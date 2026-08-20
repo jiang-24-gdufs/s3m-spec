@@ -1,10 +1,11 @@
 # S3M 渲染原理：从相机决策到模型原材料
 
-<!-- markdownlint-disable MD013 MD025 MD032 -->
 
 [toc]
 
 > 本文以 `S3M_SDK/S3M_JS/CBD.html` 为主线，聚焦 S3M 体系中最核心的两个专有环节——**相机驱动的 LOD 调度**和 **S3MB 二进制数据解析**。后续的 GPU 资源创建与 DrawCommand 提交属于通用 WebGL/Cesium 渲染管线，本文仅做概要串联。
+
+与 Cesium `Cesium3DTileset` 的架构对照见 [S3M 与 3D Tiles 架构对照](../../cesium/docs/s3m-rendering-vs-3dtiles-architecture.md)；范围审查、截图资源说明和有限的补充项见 [S3M 渲染原理补充](./s3m-rendering-supplement.md)。
 
 ## 1. 架构鸟瞰：四条生产线与本文范围
 
@@ -316,11 +317,15 @@ function updateTiles(layer, frameState) {
 | 热运行 `schedule` | READY Tile URL、PageLOD `canRefine`、child 状态、三个队列长度、selected PageLOD 数 | “内容已复用；本帧主要做可见性和 LOD 选择，只有新 child 才进入请求/处理链。” |
 | 冷热混合帧 | 父 Tile 的 READY 状态、新 child 的 `UNLOADED/LOADING`、父层是否入 render queue | “同一帧可以同时存在复用内容和新内容，父层承担 child 未 ready 期间的视觉连续性。” |
 
-**本节小结：** 冷启动关注“第一份数据如何进入系统”，热运行关注“已有数据如何被重新选择”。不要用首帧空队列判断调度器失效，也不要用热运行的短路径推断首次加载没有解析和 GPU 创建阶段。
+冷启动关注“第一份数据如何进入系统”，热运行关注“已有数据如何被重新选择”。
 
-<!-- 截图占位符：冷启动与热运行并排对照。建议文件名：schedule-cold-vs-hot.png；左图 root UNLOADED→_requestTiles，右图 READY→PageLOD.canRefine→_renderQueue。配套文字：schedule 算法未改变，改变的是 Tile 的持久状态与缓存命中情况。 -->
+![update 开始时的空工作队列](../debug-images/schedule_3_frame_start.png)
 
-> 截图占位符：冷启动和热运行的 `schedule` 并排对照（队列、Tile 状态、PageLOD 决策）。
+图中 `update` 刚进入 `schedule`，`_requestTiles`、`_processTiles` 和 `_renderQueue` 仍为空。它适合说明“帧前清单是临时的”，不能据此判断 Layer 没有已加载内容；应继续执行当前帧的 Scheduler。
+
+![schedule 完成后的 render queue](../debug-images/schedule_3_frame_end.png)
+
+图中同一次更新已经得到 22 个 RenderEntity 进入 `_renderQueue`。它与上一张图配套使用，说明 schedule 的结果不是永久缓存，而是由当前相机、Tile 状态和 PageLOD 决策在本帧重新生成的。
 
 ## 6. Scheduler：LOD 调度的完整算法
 
@@ -525,11 +530,7 @@ S3M 的 `S3MTile` 对应一个 S3MB 文件，而一个文件可以包含多个 P
 
 图中断点位于 PageLOD 遍历和 `canRefine` 分支。配套文字应说明：Tile 已经拥有 PageLOD 和 RenderEntity，当前 `rangeData`、`rangeMode`、`canRefine`、child 状态决定是继续选父层还是向更细层下钻。若截图中 `priority: NaN`，应按文档第 6.6 节记录为当前源码的优先级实现观察，不要把它误判为 PageLOD 的 `canRefine` 错误。
 
-<!-- 截图占位符：Scheduler PageLOD 深度优先遍历结束。建议文件名：schedule-render-queue.png；断点：`selectPagelods` 汇总循环之后；应显示 stack.length、selected PageLOD 数、每个 renderEntities.length、layer._renderQueue.length。配套文字：本帧最终选择了哪些实体进入 updateTiles。 -->
-
-> 截图占位符：`selectPageLods → _renderQueue` 的最终汇总结果。
-
-**本节小结：** Scheduler 的本质不是递归地“把所有子 Tile 加载出来”，而是每帧做一份最小工作计划：不可见就剪枝；当前层够用就画当前层；需要细化但 child 未 ready 就保留父层并推进 child；child ready 才继续下钻。PageLOD 粒度、帧号去重、LRU touch 和后置优先级共同让这份计划既稳定又可扩展。
+Scheduler 每帧做一份最小工作计划：不可见就剪枝；当前层够用就画当前层；需要细化但 child 未 ready 就保留父层并推进 child；child ready 才继续下钻。PageLOD 粒度、帧号去重、LRU touch 和后置优先级共同让这份计划既稳定又可扩展。
 
 ## 7. PageLOD 的 canRefine 判定：三种 LOD 公式
 
@@ -628,10 +629,12 @@ function isLayerVisible(layer, frameState) {
 ```
 
 **排查链：** 模型不显示时，第一步检查可见性，而非 LOD 或解析。
+<video controls src="../debug-images/model-invisible.mp4" width="900"></video>
 
-<!-- 截图占位符：Tile 可见性判定。建议文件名：tile-visibility.png；断点：S3MTile.updateVisibility 返回后；应显示 camera.positionWC、distanceToCamera、centerZDepth、visibilityPlaneMask、visible、visibleDistanceMin/Max。配套文字：只有视锥、距离范围和 Layer 可见性都通过，Tile 才能进入后续调度。 -->
+![模型不可见时的调试现场](../debug-images/model-invisible.png)
 
-> 截图占位符：`updateVisibility` 的相机、包围体和 `visible` 判定结果。
+
+
 
 ## 9. 父子 Tile 的切换时序
 
@@ -1193,10 +1196,6 @@ transformResource 执行顺序：
 
 GPU 资源创建通过 `frameState.jobScheduler` 预算分帧执行。所有 entity 都 ready 后，`tile.contentState` 才进入 `READY`。
 
-<!-- 截图占位符：GPU 资源分帧创建。建议文件名：transform-resource-jobs.png；断点：S3MTile.transformResource 或 RenderEntity.transformResource；应显示 vertexBufferToCreate、indexBufferToCreate、shaderProgramToCreate 三个队列跨帧减少，VertexArray/ShaderProgram/colorCommand 和 entity.ready。配套文字：解析完成不等于 GPU ready，jobScheduler 可能让这一步持续多个 frame。 -->
-
-> 截图占位符：`transformResource` 的三类 GPU 创建队列与 `entity.ready` 状态。
-
 ## 16. DrawCommand 提交（概要）
 
 源码：[S3MCacheFileRenderEntity.js:259](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/Factory/S3MCacheFileRenderEntity.js#L259)
@@ -1212,10 +1211,6 @@ entity.update(frameState)
 
 `DrawCommand` 携带了 `VertexArray`、`ShaderProgram`、`UniformMap`、`RenderState` 和 `Pass` 等完整信息。它不是已经画好的像素，而是一张"请在本帧按这些资源绘制"的任务单。
 
-<!-- 截图占位符：DrawCommand 提交前后。建议文件名：update-command-list.png；断点：S3MCacheFileRenderEntity.update 中 push 前后；应显示 entity.ready、colorCommand、style3D.fillStyle、command.pass、frameState.commandList.length 前后值。配套文字：RenderEntity 已 ready 仍要被 Scheduler 选中并 push command，才有机会进入 Cesium 后续渲染 pass。 -->
-
-> 截图占位符：`RenderEntity.update` 将 `colorCommand` push 到 `frameState.commandList` 的前后对照。
-
 ## 17. 缓存与回收（概要）
 
 源码：[S3MLayerCache.js](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MLayerCache.js)
@@ -1224,10 +1219,6 @@ entity.update(frameState)
 - `postPassesUpdate` 阶段调用 `unloadTiles`，按 LRU 策略回收不活跃的 Tile。
 - `tile.free()` 销毁 PageLOD 和 RenderEntity 的 GPU 资源。
 - 再次可见时重新走请求→解析→资源创建链路。
-
-<!-- 截图占位符：Cache 回收。建议文件名：cache-unload-and-reload.png；断点：postPassesUpdate/freeResource/unloadTile；应显示 tile.cacheNode、touchedFrame、contentState、pageLods.length，以及重新进入视野后的 URL 和请求状态。配套文字：touch 保护当前访问内容，free 后 Tile 才能重新走冷启动链路。 -->
-
-> 截图占位符：LRU touch、回收和重新请求的前后状态。
 
 ---
 
@@ -1290,24 +1281,6 @@ S3M 的核心设计智慧在于 **调度策略和数据格式的耦合**：
   → 检查 colorCommand（DrawCommand 是否存在）
   → 检查 frameState.commandList 长度变化
 ```
-
-### 20.1 截图补充总表
-
-文档中的截图应服务于“状态转移”说明，而不是单纯展示 DevTools 界面。建议按下面的优先级逐步补齐：
-
-| 优先级 | 建议截图 | 当前状态 | 图片旁必须回答的问题 |
-| --- | --- | --- | --- |
-| P0 | `load-config_1.png`、`load-config_2.png` | 已有 | 配置读到了什么、root Tile 如何建立、首个 URL 和包围体是什么？ |
-| P0 | `schedule_1.png`、`schedule_2.png` | 已有 | 冷启动 root 为什么进入请求、热运行 PageLOD 为什么触发 `canRefine`？ |
-| P0 | `update.png` | 已有 | `S3MTilesLayer.update` 四个阶段从哪里开始、各阶段输出给谁？ |
-| P0 | `request-content-network.png` | 占位 | `_requestTiles` 中的候选如何变成真实 `.s3mb` 网络请求？请求被节流时是什么状态？ |
-| P0 | `parse-buffer-output.png`、`content-parser-assembly.png` | 占位 | 二进制中间对象何时完整、何时已经装配成 PageLOD/RenderEntity？ |
-| P1 | `tile-visibility.png`、`schedule-render-queue.png` | 占位 | 可见性剪枝后本帧到底选择了哪些 PageLOD 和实体？ |
-| P1 | `tile-parent-child-handoff.png`、`schedule-cold-vs-hot.png` | 占位 | 冷启动、热运行和父子 Tile 接管的差别是什么？ |
-| P1 | `transform-resource-jobs.png`、`update-command-list.png` | 占位 | 解析完成后为什么还要等待 GPU job，以及 ready 实体如何进入 commandList？ |
-| P2 | `cache-unload-and-reload.png` | 占位 | touch、LRU 回收和重新进入视野后的冷启动如何衔接？ |
-
-每张图片建议配三句短文：第一句说明“断点在哪个方法”；第二句列出“此刻最重要的 3～6 个字段”；第三句明确“从这些字段能得出什么结论，下一步应追哪个方法”。避免只写“这里可以看到 Tile 已加载”，因为“已下载、已解析、GPU ready、已提交命令”是四个不同结论。
 
 ## 21. 源码阅读路线
 
