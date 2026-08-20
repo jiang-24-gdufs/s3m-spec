@@ -5,7 +5,39 @@
 
 > 本文以 `S3M_SDK/S3M_JS/CBD.html` 为主线，聚焦 S3M 体系中最核心的两个专有环节——**相机驱动的 LOD 调度**和 **S3MB 二进制数据解析**。后续的 GPU 资源创建与 DrawCommand 提交属于通用 WebGL/Cesium 渲染管线，本文仅做概要串联。
 
-与 Cesium `Cesium3DTileset` 的架构对照见 [S3M 与 3D Tiles 架构对照](../../cesium/docs/s3m-rendering-vs-3dtiles-architecture.md)；范围审查、截图资源说明和有限的补充项见 [S3M 渲染原理补充](./s3m-rendering-supplement.md)。
+与 Cesium `Cesium3DTileset` 的架构对比 [S3M 与 3D Tiles 精简架构对比](./s3m-rendering-vs-3dtiles-architecture-summary.md)
+
+## 结论先行：S3M 渲染原理概论
+
+先把 CBD 模型“为什么会出现”压缩成一句话：**每一帧，S3M 先根据相机决定哪些 Tile 值得看、是否需要更细的 PageLOD；再按需请求并解析 S3MB；最后把已经准备好的 RenderEntity 转成 DrawCommand，交给 Cesium 的统一渲染器。**
+
+可以把整个过程理解成一条生产线：
+
+```text
+相机 / FrameState
+      ↓
+可见性 + LOD 选择（schedule）
+      ↓
+请求 .s3mb（requestTiles）
+      ↓
+解析 S3MB、建立 PageLOD / RenderEntity（parseBuffer + ContentParser）
+      ↓
+分帧创建 Buffer / Shader / VertexArray（processTiles）
+      ↓
+提交 DrawCommand（updateTiles → frameState.commandList）
+```
+
+其中最容易混淆的三个概念是：
+
+| 概念 | 直观理解 | 调试时应看什么 |
+| --- | --- | --- |
+| Tile | 一个可被请求、缓存和回收的 `.s3mb` 运行时节点 | `contentResource.url`、`contentState`、`pageLods`、缓存状态 |
+| PageLOD | 一个 S3MB 内部的细节层分支，决定当前层是否需要 child | `rangeMode`、`rangeData`、`canRefine`、`childTile` |
+| RenderEntity / DrawCommand | 从文件内容生成的可绘制对象，以及本帧提交给 Cesium 的绘制任务 | `renderEntities.length`、`entity.ready`、`colorCommand`、`commandList.length` |
+
+因此，“请求成功”“解析成功”“GPU 资源就绪”和“画面中出现”不是同一个状态。
+
+理解 S3M 时，建议始终沿着这四个边界追踪。
 
 ## 1. 架构鸟瞰：四条生产线与本文范围
 
@@ -68,13 +100,13 @@ S3MPageLod（LOD 决策的最小粒度）
 
 ---
 
-# 第一部分：相机位置决定需要哪些细节
+# 一、相机驱动的 Tile 选择与 LOD 调度
 
 > 对应生产线 ①——S3M 的 LOD 调度策略
 
 ## 3. 为什么需要 LOD 调度
 
-CBD 数据集可能包含数百个 `.s3mb` 文件，每个文件可能有几 MB 到几十 MB。如果一次全部加载：
+S3M数据集可能包含数百个 `.s3mb` 文件，每个文件可能有几 MB 到几十 MB。如果一次全部加载：
 
 - 网络带宽耗尽，页面卡死
 - GPU 显存溢出
@@ -131,21 +163,17 @@ layer._rootTiles.push(tile);  // 调度的起点
 
 ![loadConfig 读取 CBD 配置并解析 fileType](../debug-images/load-config_1.png)
 
-图中应配套说明：当前断点位于 `S3MTilesLayer.loadConfig` 的 `config` 回调，已经拿到 CBD 的 `s3m:FileType`、配置对象和位置字段，但还没有创建 GPU 资源。重点阅读 `config.extensions["s3m:FileType"]`、`config.tiles`/`rootTiles` 和 `layer.modelMatrix`，不要把配置对象存在误认为根 S3MB 已完成加载。
+图中应配套说明：当前断点位于 `S3MTilesLayer.loadConfig` 的 `config` 回调，已经拿到 CBD 的 `s3m:FileType`、配置对象和位置字段。
 
 ![loadConfig 创建 root S3MTile](../debug-images/load-config_2.png)
 
-图中应配套说明：`new S3MTile(...)` 将配置中的文件名和包围体转成 root Tile，随后写入 `layer._rootTiles`。这一刻最应该记录 `tile.fileName`、`tile.contentResource.url`、`tile.isRootTile`、`tile.contentState` 和 `tile.boundingVolume`；下一次进入 `schedule` 时它才会根据这些字段决定是否请求。
-
-<!-- 截图占位符：配置完成后的 layer 状态。建议文件名：load-config_3-layer-ready.png；断点：loadConfig readyPromise resolve 前后；画面应同时显示 layer.ready、fileType、modelMatrix、rootTiles.length 与首个 root 的 URL。配套文字：ready 只代表调度起点建立，不代表模型可绘制。 -->
-
-> 截图占位符：配置完成后的 Layer 总览（`layer.ready`、`fileType`、`modelMatrix`、`_rootTiles.length`、首个 root URL）。
+图中应配套说明：`new S3MTile(...)` 将配置中的文件名和包围体转成 root Tile，随后写入 `layer._rootTiles`。下一次进入 `schedule` 时它才会根据这些字段决定是否请求。
 
 ## 5. `S3MTilesLayer.update`：每帧总控与四阶段流水线
 
 源码：[S3MTilesLayer.js:937](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MTilesLayer.js#L937)。
 
-`update(frameState)` 是 CBD 渲染链的帧级入口。它不直接解析 S3MB，也不直接调用 WebGL；它把同一帧的工作严格组织为**选择、请求、资源处理、命令提交**四步。把它理解为“生产线总控”最合适：前一步只产生下一步的工作清单，避免可见性遍历、网络、GPU 创建和绘制命令相互缠绕。
+在S3MTilesLayer 通过scene.primitives加载到场景中后, 会进入Scene.render这个Loop. 在Loop中primitive.update每帧都会运行一次.  `update(frameState)` 是 S3MTilesLayer 渲染链的帧级入口。它不直接解析 S3MB，也不直接调用 WebGL；它把同一帧的工作严格组织为**选择、请求、资源处理、命令提交**四步。把它理解为“生产线总控”最合适：前一步只产生下一步的工作清单，避免可见性遍历、网络、GPU 创建和绘制命令相互缠绕。
 
 ```text
 update(frameState)
@@ -156,6 +184,8 @@ update(frameState)
  ├── 4. updateTiles(...)         ← 命令：向 frameState.commandList 提交绘制
  └── 5. 样式矩阵与 frameState 记录
 ```
+
+四步的顺序不可任意交换：Scheduler 先形成一致的选择结果，网络再按优先级接收请求，GPU 创建再按预算推进，最后只提交当前选择的实体。它用至少一帧的延迟换取相机快速响应、父层持续可见和可控的网络/GPU 峰值。
 
 ### 5.1 进入四步之前：三个早退门槛与一个依赖门槛
 
@@ -207,7 +237,7 @@ function requestTiles(layer) {
 }
 ```
 
-这一步先按 `tile.priority` 升序排序，再依次调用 `requestContent()`。`requestContent` 自己创建带 `throttle`、`throttleByServer`、`serverKey` 与 priority function 的 Cesium `Request`；若 `fetchArrayBuffer()` 返回 `undefined`，表示 RequestScheduler 暂时没有接受该请求，Tile 保持可在后续帧重试的状态。
+这一步先按 `tile.priority` 升序排序，再依次调用 `requestContent()`。
 
 排序发生在真正创建 `Request` 之前，所以相机中心附近、屏幕重要性更高且更近的候选可以优先占用有限的网络槽位。请求完成后的 `contentReadyFunction` 是异步回调：它通常发生在这次 `update` 返回之后，因而**本帧刚发起下载的 Tile 不会在同一条同步调用栈里直接进入 GPU 创建或绘制。**
 
@@ -243,17 +273,7 @@ function updateTiles(layer, frameState) {
 
 四步完成后，若 `this._style3D._dirty` 为 true，`updateMatModel(this)` 根据 layer 的经纬度、`height` 和 `style3D.bottomAltitude` 重算 `modelMatrix` 与 `invModelMatrix`，再清掉 dirty 标记；随后 `_frameState` 保存当前传入的 frameState 引用。它们不属于四步工作清单流，但解释了为什么修改底部高程或样式时会影响后续空间变换。
 
-从这段 `update` 本身能确认的是“Layer 级矩阵被更新”；它没有在这里显式遍历所有既有 RenderEntity 重新生成其 `modelMatrix`。若动态修改高度/插入点后出现内容位置与预期不一致，应继续追踪样式 setter 和实体 uniform/modelMatrix 的使用点，而不要仅凭这一段假设所有已加载实体都已同步重建。
 
-![S3MTilesLayer.update 四步总控入口](../debug-images/update.png)
-
-图中断点位于 `this._schuduler.schedule(this, frameState)`。配套文字应按调用顺序读取下方四行：此处还没有看到本帧请求、GPU 处理和命令提交的结果；需要继续单步到 `requestTiles`、`processTiles`、`updateTiles`，并在每一步记录三个队列和 `frameState.commandList.length` 的变化。
-
-<!-- 截图占位符：update 四步前后队列对照。建议文件名：update-pipeline-before-after.png；同一 frameNumber 分别截 schedule 后、requestTiles 后、processTiles 后、updateTiles 后；应显示 _requestTiles、_processTiles、_renderQueue 和 commandList.length。配套文字：四个函数分别改变了哪一类工作状态。 -->
-
-> 截图占位符：`schedule → requestTiles → processTiles → updateTiles` 的同帧状态变化。
-
-**本节小结：** 四步的顺序不可任意交换：Scheduler 先形成一致的选择结果，网络再按优先级接收请求，GPU 创建再按预算推进，最后只提交当前选择的实体。它用至少一帧的延迟换取相机快速响应、父层持续可见和可控的网络/GPU 峰值。
 
 ### 5.7 冷启动与热运行：同一套 `schedule`，不同的 Tile 状态
 
@@ -307,7 +327,7 @@ function updateTiles(layer, frameState) {
   → 无新请求、无新 GPU job 时，主要工作是更新 render queue 和 commandList
 ```
 
-实际移动相机时往往是混合状态：画面中心附近的 Tile 处于热运行，刚进入视野的 child 处于冷启动。截图时应避免只截“全冷”或“全热”的理想状态；一张有价值的热运行图应同时显示已 READY 的父/兄弟 Tile，以及新进入 `_requestTiles` 或 `_processTiles` 的 child。
+实际移动相机时往往是混合状态：画面中心附近的 Tile 处于热运行，刚进入视野的 child 处于冷启动。
 
 冷启动与热运行的截图判据：
 
@@ -670,10 +690,6 @@ function isLayerVisible(layer, frameState) {
 1. 首次 `createChildTile()` 时不发网络请求——通常下一帧才加入 `_requestTiles`。
 2. 在 child 未创建、UNLOADED、LOADING 或已解析待 GPU 时，父层会被选中并绘制；但 child 已创建后若被判为不可见，当前分支不会再显式选中父层，需结合包围体与 `visible` 排查。
 
-<!-- 截图占位符：父子 Tile 接管过程。建议文件名：tile-parent-child-handoff.png；建议连续三张：父层继续绘制、child LOADING/处理、child READY 后进入 stack；应显示父/子 URL、contentState、canRefine、selected PageLOD 和 renderQueue。配套文字：父层持续显示的前提是 child 处于正常准备状态且可见；READY 后才下钻。 -->
-
-> 截图占位符：父 PageLOD → child Tile 的三阶段接管过程。
-
 ## 10. 请求调度与优先级
 
 当多个 Tile 同时需要下载时，不能无序发起请求。`S3MTile.updatePriority` 综合三个维度计算优先级：
@@ -695,7 +711,7 @@ S3MTile.prototype.updatePriority = function(layer, frameState) {
 
 ---
 
-# 第二部分：S3M 文件提供模型原材料
+# 二、S3MB 内容解析与运行时对象构建
 
 > 对应生产线 ②——S3MB 二进制格式的解析
 
@@ -740,14 +756,6 @@ async function contentReadyFunction(layer, tile, arrayBuffer) {
 **两步串联：**
 1. `S3ModelParser.parseBuffer`：纯二进制解析，把 ArrayBuffer 拆成中间对象
 2. `S3MContentParser.parse`：把中间对象装配为运行时的 PageLOD 和 RenderEntity
-
-<!-- 截图占位符：requestContent 网络请求。建议文件名：request-content-network.png；断点：S3MTile.requestContent 中 fetchArrayBuffer 返回后；应同时显示 tile.contentResource.url、Request 状态、contentState=LOADING、Network 的 .s3mb 响应。配套文字：_requestTiles 只是候选清单，真正的请求在这里才尝试发出。 -->
-
-> 截图占位符：`requestContent` 与 Network `.s3mb` 请求对应关系（URL、Request 状态、Tile 状态）。
-
-<!-- 截图占位符：请求被 Cesium RequestScheduler 暂缓。建议文件名：request-throttled.png；断点：fetchArrayBuffer 返回 undefined 的分支；应显示 RequestScheduler 未接受请求、tile.requestedFrame、priority 和下一帧重试。配套文字：没有 Network 请求不一定是 URL 错误，也可能是请求节流。 -->
-
-> 截图占位符：请求被节流时的 `undefined` Promise 与下一帧重试。
 
 ## 12. S3ModelParser.parseBuffer：S3MB 二进制格式剖析
 
@@ -999,10 +1007,6 @@ result = {
 
 **它不含任何 GPU 资源**——没有 Buffer、没有 Texture 对象、没有 Shader。它只是把二进制字节翻译成了 JavaScript 可操作的结构化数据。
 
-<!-- 截图占位符：parseBuffer 输出总览。建议文件名：parse-buffer-output.png；断点：parseBuffer 返回前；应显示 version、compressedType、bytesOffset、groupNode.pageLods.length、geoPackage 数量、texturePackage 数量和 materials。配套文字：二进制解析成功只代表结构化中间对象完整，尚未形成 GPU 资源。 -->
-
-> 截图占位符：`S3ModelParser.parseBuffer` 返回前的中间对象统计与最后一个 `bytesOffset`。
-
 ## 13. S3MContentParser.parse：从中间对象到运行时描述
 
 源码：[S3MContentParser.js:266](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MContentParser.js#L266)
@@ -1084,7 +1088,7 @@ function parsePagelods(layer, content, materialTable) {
 `S3MContentFactory` 是一个工厂映射：
 
 ```text
-"OSGBCacheFile" → S3MCacheFileRenderEntity  (CBD 使用)
+"OSGBCacheFile" → S3MCacheFileRenderEntity
 "OSGBFile"      → S3MObliqueRenderEntity
 ```
 
@@ -1129,10 +1133,6 @@ ArrayBuffer
   → tile 进入“已解析、待 GPU”中间阶段（当前代码写入未定义的 `ContentState.LOADED`）
 ```
 
-<!-- 截图占位符：S3MContentParser.parse 装配结果。建议文件名：content-parser-assembly.png；断点：`await S3MContentParser.parse(...)` 返回后、`createChildren` 之前；应显示 content.version、materialTable 的材质/纹理数量、pagelods.length、每个 PageLOD 的 rangeMode/rangeList/childTile/renderEntities.length，以及 layer.fileType。配套文字：此时已完成格式对象到 RenderEntity 描述的装配，但还没有 GPU buffer、shader 或 DrawCommand。 -->
-
-> 截图占位符：`S3MContentParser.parse` 返回的 PageLOD 描述、材质表和 RenderEntity 数量。
-
 ## 14. S3MB 格式的完整数据流图
 
 ```text
@@ -1175,7 +1175,7 @@ ArrayBuffer
 
 ---
 
-# 第三部分：通用渲染（概要）
+# 三、GPU 资源与绘制命令（简要衔接）
 
 > 以下属于 ③④ 的通用 WebGL/Cesium 渲染流程，不是 S3M 的专有设计。
 
@@ -1222,7 +1222,7 @@ entity.update(frameState)
 
 ---
 
-# 第四部分：融会贯通
+# 四、从调度到绘制：整体因果链与排查
 
 ## 18. 完整因果链一览
 
@@ -1281,22 +1281,6 @@ S3M 的核心设计智慧在于 **调度策略和数据格式的耦合**：
   → 检查 colorCommand（DrawCommand 是否存在）
   → 检查 frameState.commandList 长度变化
 ```
-
-## 21. 源码阅读路线
-
-建议按以下顺序阅读源码，每个文件只需关注标注的核心方法：
-
-| 顺序 | 文件 | 核心关注 |
-| --- | --- | --- |
-| 1 | `S3MTilesLayer.js` | `loadConfig`（配置）、`update`（帧驱动） |
-| 2 | `S3MLayerScheduler.js` | `schedule`（完整的调度算法，仅 153 行） |
-| 3 | `S3MPageLod.js` | `update`（三种 LOD 公式，仅 44 行） |
-| 4 | `S3MTile.js` | `requestContent`、`contentReadyFunction`、`transformResource` |
-| 5 | `S3ModelParser.js` | `parseBuffer`（入口）、`parsePageLOD`、`parseSkeleton` |
-| 6 | `S3MContentParser.js` | `parse`、`parsePagelods`、`parseGeodes` |
-| 7 | `S3MCacheFileRenderEntity.js` | `transformResource`、`createCommand`、`update` |
-
-其中 `S3MLayerScheduler.js`（153 行）和 `S3MPageLod.js`（65 行）是理解 S3M 调度最精简的两个文件——建议优先完整阅读。
 
 ## 附：与 Cesium 3D Tiles 的对应参考
 
