@@ -1,5 +1,7 @@
 # S3M 渲染原理：从相机决策到模型原材料
 
+<!-- markdownlint-disable MD013 MD025 MD032 -->
+
 [toc]
 
 > 本文以 `S3M_SDK/S3M_JS/CBD.html` 为主线，聚焦 S3M 体系中最核心的两个专有环节——**相机驱动的 LOD 调度**和 **S3MB 二进制数据解析**。后续的 GPU 资源创建与 DrawCommand 提交属于通用 WebGL/Cesium 渲染管线，本文仅做概要串联。
@@ -47,7 +49,7 @@ S3MTilesLayer（数据集级 primitive）
 S3MTile（一个 .s3mb 文件的运行时状态）
  ├── contentResource                 ← 文件 URL
  ├── boundingVolume                  ← 空间包围体（用于可见性和距离计算）
- ├── contentState                    ← UNLOADED → LOADING → (LOADED) → READY
+ ├── contentState                    ← UNLOADED → LOADING → 已解析待 GPU → READY
  └── pageLods: S3MPageLod[]          ← 该文件内的 LOD 分支
 
 S3MPageLod（LOD 决策的最小粒度）
@@ -124,38 +126,227 @@ layer._rootTiles.push(tile);  // 调度的起点
 
 `readyPromise` 在此 resolve——但**它只代表"知道从哪开始"，不代表模型已经画出来**。
 
-## 5. 每帧驱动：Scheduler 的三阶段流水线
+### 配置阶段截图
 
-源码：[S3MTilesLayer.update](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MTilesLayer.js#L937)
+![loadConfig 读取 CBD 配置并解析 fileType](../debug-images/load-config_1.png)
 
-Cesium 每帧调用 `S3MTilesLayer.update(frameState)`，它依次执行：
+图中应配套说明：当前断点位于 `S3MTilesLayer.loadConfig` 的 `config` 回调，已经拿到 CBD 的 `s3m:FileType`、配置对象和位置字段，但还没有创建 GPU 资源。重点阅读 `config.extensions["s3m:FileType"]`、`config.tiles`/`rootTiles` 和 `layer.modelMatrix`，不要把配置对象存在误认为根 S3MB 已完成加载。
+
+![loadConfig 创建 root S3MTile](../debug-images/load-config_2.png)
+
+图中应配套说明：`new S3MTile(...)` 将配置中的文件名和包围体转成 root Tile，随后写入 `layer._rootTiles`。这一刻最应该记录 `tile.fileName`、`tile.contentResource.url`、`tile.isRootTile`、`tile.contentState` 和 `tile.boundingVolume`；下一次进入 `schedule` 时它才会根据这些字段决定是否请求。
+
+<!-- 截图占位符：配置完成后的 layer 状态。建议文件名：load-config_3-layer-ready.png；断点：loadConfig readyPromise resolve 前后；画面应同时显示 layer.ready、fileType、modelMatrix、rootTiles.length 与首个 root 的 URL。配套文字：ready 只代表调度起点建立，不代表模型可绘制。 -->
+
+> 截图占位符：配置完成后的 Layer 总览（`layer.ready`、`fileType`、`modelMatrix`、`_rootTiles.length`、首个 root URL）。
+
+## 5. `S3MTilesLayer.update`：每帧总控与四阶段流水线
+
+源码：[S3MTilesLayer.js:937](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MTilesLayer.js#L937)。
+
+`update(frameState)` 是 CBD 渲染链的帧级入口。它不直接解析 S3MB，也不直接调用 WebGL；它把同一帧的工作严格组织为**选择、请求、资源处理、命令提交**四步。把它理解为“生产线总控”最合适：前一步只产生下一步的工作清单，避免可见性遍历、网络、GPU 创建和绘制命令相互缠绕。
 
 ```text
 update(frameState)
- ├── scheduler.schedule(layer, frameState)  ← 决策：谁该下载/处理/绘制
- ├── requestTiles(layer)                    ← 执行：发网络请求
- ├── processTiles(layer, frameState)        ← 执行：推进 GPU 资源创建
- └── updateTiles(layer, frameState)         ← 执行：提交 DrawCommand
+ ├── 0. 前置门槛：Layer/视口/pick/CRN 是否允许本帧进入主链
+ ├── 1. scheduler.schedule(...)  ← 决策：填充三类帧级清单
+ ├── 2. requestTiles(...)        ← 网络：按优先级尝试请求 S3MB
+ ├── 3. processTiles(...)        ← GPU：推进已解析 Tile 的资源创建
+ ├── 4. updateTiles(...)         ← 命令：向 frameState.commandList 提交绘制
+ └── 5. 样式矩阵与 frameState 记录
 ```
 
-在此之前，`prePassesUpdate` 会在新帧清空三个工作清单：
+### 5.1 进入四步之前：三个早退门槛与一个依赖门槛
 
 ```js
-// S3MTilesLayer.js:856
-if (frameState.newFrame) {
-    this._requestTiles.length = 0;
-    this._processTiles.length = 0;
-    this._renderQueue.length = 0;
+if (!this.ready || !isLayerVisible(this, frameState) ||
+    (frameState.passes.pick && !this._selectEnabled)) {
+  return;
+}
+
+if (!CRNTranscoder.wasmReady) {
+  CRNTranscoder.init();
+  return;
 }
 ```
 
-**核心设计原则：** 这三个数组是**本帧工作清单**，不是永久状态。每帧都是一次全新的决策，Tile 本身的 `contentState` 和 GPU 资源才是跨帧的持久状态。
+| 门槛 | 实际判断 | 为什么放在所有调度之前 | 调试含义 |
+| --- | --- | --- | --- |
+| 配置就绪 | `this.ready` | 根 Tile、base URL、`fileType`、`modelMatrix` 尚未建立时，遍历没有意义 | `readyPromise` resolve 只代表可开始调度，不代表已显示 |
+| Layer 可见 | `isLayerVisible` 检查可见高度、子视口可见性与 `layer.visible` | 整个数据集不可见时不再请求/创建/提交，节省网络和 GPU | 先查 `camera.positionCartographic.height`、`_minVisibleAltitude`、`_maxVisibleAltitude`、`multiViewportIndex` |
+| 拾取 pass | `frameState.passes.pick && !this._selectEnabled` | 当前是拾取而 Layer 禁止选择时，完全跳过该 Layer | 不要用 pick pass 的结果判断普通 color pass 是否会显示 |
+| CRN 转码器 | `CRNTranscoder.wasmReady` | CRN 纹理在内容装配阶段可能需要 wasm 转码；先初始化可避免进入中途才发现依赖不可用 | 首帧只调用 `init()` 并返回是正常现象；观察 wasm 是否最终 ready |
+
+`prePassesUpdate` 是这段主链的帧前搭档：仅在 `frameState.newFrame` 时 reset cache 分界，并清空 `_requestTiles`、`_processTiles`、`_renderQueue`。这三个数组是**本帧工作清单**，不是永久状态；Tile 的 `contentState`、`pageLods`、RenderEntity 和 cache node 才跨帧保存。若同一帧有多个 pass，不能因为数组没有再次清空就误判为上一帧的残留。
+
+### 5.2 第一步：`schedule` 只做选择，绝不做重活
+
+```js
+this._schuduler.schedule(this, frameState);
+```
+
+注意源码属性拼写为 `_schuduler`；它保存的是一个 `S3MLayerScheduler` 实例。该调用遍历可见 root/child Tile 和已 READY Tile 内的 PageLOD，产生三个输出：
+
+| Scheduler 输出 | 进入条件 | 下一步消费者 | 设计原因 |
+| --- | --- | --- | --- |
+| `_requestTiles` | Tile 可见、尚未加载、且需要当前分支的内容 | `requestTiles` | 将“需要数据”的判断和真实网络调用分离，才能先收集并排序请求 |
+| `_processTiles` | Tile 内容已解析、但 RenderEntity 尚未全部 ready | `processTiles` | GPU 创建受 job budget 限制，不能假设解析结束即可绘制 |
+| `_renderQueue` | 当前 PageLOD 被选中，且其所属 Tile 已 READY | `updateTiles` | 只把当前帧应显示的实体提交为 DrawCommand，避免全量遍历所有已加载内容 |
+
+Scheduler 还会 `touchTile`，让当前帧访问过的 Tile 在 LRU cache 中变成近期使用。它不发 HTTP、不解压 S3MB、不创建 buffer；保持“决策无重活”的边界，能让每帧相机变化时仍快速得到一份一致的工作计划。
+
+### 5.3 第二步：`requestTiles` 将选择结果交给网络调度器
+
+```js
+function requestTiles(layer) {
+  layer._requestTiles.sort(sortRequestByPriority);
+  for (const tile of layer._requestTiles) {
+    tile.requestContent();
+  }
+}
+```
+
+这一步先按 `tile.priority` 升序排序，再依次调用 `requestContent()`。`requestContent` 自己创建带 `throttle`、`throttleByServer`、`serverKey` 与 priority function 的 Cesium `Request`；若 `fetchArrayBuffer()` 返回 `undefined`，表示 RequestScheduler 暂时没有接受该请求，Tile 保持可在后续帧重试的状态。
+
+排序发生在真正创建 `Request` 之前，所以相机中心附近、屏幕重要性更高且更近的候选可以优先占用有限的网络槽位。请求完成后的 `contentReadyFunction` 是异步回调：它通常发生在这次 `update` 返回之后，因而**本帧刚发起下载的 Tile 不会在同一条同步调用栈里直接进入 GPU 创建或绘制。**
+
+### 5.4 第三步：`processTiles` 分帧推进 GPU 资源
+
+```js
+function processTiles(layer, frameState) {
+  for (const tile of layer._processTiles) {
+    tile.transformResource(frameState, layer);
+  }
+}
+```
+
+这个阶段的输入不是刚下载的 ArrayBuffer，而是已经由 `S3ModelParser.parseBuffer` 和 `S3MContentParser.parse` 装配完、拥有 `pageLods` 与 RenderEntity 的 Tile。`tile.transformResource` 会让未 ready 的实体依次尝试建立 batch table、顶点/索引 buffer、shader、vertex array 和 DrawCommand；其中 buffer 与 shader job 必须由 `frameState.jobScheduler` 接受，因而常常跨多帧完成。
+
+为什么不能在下载回调中立即创建所有 GPU 资源？因为大量 Tile 同时返回时会把 shader 编译和 buffer 上传集中到一个帧，造成明显卡顿甚至超出浏览器资源预算。把它放在 `processTiles`，让 Cesium 的 jobScheduler 分配预算，是“持续渐进加载”而不是“网络一回来就卡一帧”的关键。
+
+### 5.5 第四步：`updateTiles` 提交已经选中的绘制命令
+
+```js
+function updateTiles(layer, frameState) {
+  for (const renderEntity of layer._renderQueue) {
+    renderEntity.update(frameState, layer);
+  }
+}
+```
+
+`updateTiles` 不再选择 LOD，也不再建 GPU 资源；它只让 Scheduler 已选中的 `RenderEntity` 将 `colorCommand` 和可选边线命令 push 到 `frameState.commandList`。Cesium 后续在相应 pass 中执行这些命令，GPU 才真正绘制像素。
+
+这一步放在 `processTiles` 之后，并不意味着“本帧刚变 READY 的 child 一定马上接管”。因为 `_renderQueue` 已在第一步 `schedule` 中生成：一个 Tile 即使在第三步末尾刚变 READY，也通常要到**下一帧重新 schedule** 后才会被深入遍历并进入正确的 render queue。父 PageLOD 在 child 尚未 READY 时先被选中，正是为了覆盖这段异步和分帧延迟。
+
+### 5.6 四步之后：样式变换与本帧引用
+
+四步完成后，若 `this._style3D._dirty` 为 true，`updateMatModel(this)` 根据 layer 的经纬度、`height` 和 `style3D.bottomAltitude` 重算 `modelMatrix` 与 `invModelMatrix`，再清掉 dirty 标记；随后 `_frameState` 保存当前传入的 frameState 引用。它们不属于四步工作清单流，但解释了为什么修改底部高程或样式时会影响后续空间变换。
+
+从这段 `update` 本身能确认的是“Layer 级矩阵被更新”；它没有在这里显式遍历所有既有 RenderEntity 重新生成其 `modelMatrix`。若动态修改高度/插入点后出现内容位置与预期不一致，应继续追踪样式 setter 和实体 uniform/modelMatrix 的使用点，而不要仅凭这一段假设所有已加载实体都已同步重建。
+
+![S3MTilesLayer.update 四步总控入口](../debug-images/update.png)
+
+图中断点位于 `this._schuduler.schedule(this, frameState)`。配套文字应按调用顺序读取下方四行：此处还没有看到本帧请求、GPU 处理和命令提交的结果；需要继续单步到 `requestTiles`、`processTiles`、`updateTiles`，并在每一步记录三个队列和 `frameState.commandList.length` 的变化。
+
+<!-- 截图占位符：update 四步前后队列对照。建议文件名：update-pipeline-before-after.png；同一 frameNumber 分别截 schedule 后、requestTiles 后、processTiles 后、updateTiles 后；应显示 _requestTiles、_processTiles、_renderQueue 和 commandList.length。配套文字：四个函数分别改变了哪一类工作状态。 -->
+
+> 截图占位符：`schedule → requestTiles → processTiles → updateTiles` 的同帧状态变化。
+
+**本节小结：** 四步的顺序不可任意交换：Scheduler 先形成一致的选择结果，网络再按优先级接收请求，GPU 创建再按预算推进，最后只提交当前选择的实体。它用至少一帧的延迟换取相机快速响应、父层持续可见和可控的网络/GPU 峰值。
+
+### 5.7 冷启动与热运行：同一套 `schedule`，不同的 Tile 状态
+
+`S3MLayerScheduler.schedule` 没有单独的“冷启动模式”和“热运行模式”分支。两种场景调用的是同一段算法，区别来自 Tile 当前是否已创建、是否已缓存以及 `contentState` 是否已经推进到 READY。
+
+| 对比项 | 冷启动（首次执行） | 热运行（已有内容的后续帧） |
+| --- | --- | --- |
+| Layer 前置状态 | `ready` 刚变为 true；CRN wasm 可能还需先初始化 | Layer 已经通过前置门槛，CRN 通常已 ready |
+| root Tile | 已由 `loadConfig` 创建，但一般是 `UNLOADED` | root 或其 child 可能已处于 READY，且可能有 cache node |
+| `schedule` 的主要工作 | 更新可见性，把可见 root 放进 `_requestTiles` | 遍历 READY Tile 的 PageLOD，决定继续画当前层还是下钻 child |
+| `_requestTiles` | 通常出现首批 root S3MB 请求 | 可能为空；只有进入新区域或发生细化时才增加 |
+| `_processTiles` | 首次解析完成后才会在后续帧出现 | 只包含刚解析完或尚未完成 GPU 创建的 Tile |
+| `_renderQueue` | root 尚未 READY 时通常为空，页面可能还没有模型 | 通常包含当前可见 PageLOD 的 RenderEntity |
+| 网络与 GPU | 受下载、二进制解析、WebP/CRN、jobScheduler 连续影响 | 主要是复用已准备资源；新 child 仍可能混入冷启动链路 |
+| cache | `touch` 可能还没有对应 cache node；内容下载完成后才会 `add` | 访问到的 Tile 会被 touch，帧后回收只针对不活跃节点 |
+
+冷启动的关键时序如下：
+
+```text
+第 0 帧：Layer ready，root UNLOADED
+  → schedule 更新 root 可见性
+  → root 加入 _requestTiles
+  → requestTiles 尝试 fetchArrayBuffer
+  → 本帧通常没有 root RenderEntity 可提交
+
+网络回调：ArrayBuffer 返回
+  → S3ModelParser.parseBuffer
+  → S3MContentParser.parse
+  → createChildren
+  → root 进入“已解析、待 GPU”中间阶段
+
+下一帧：root 已解析、待 GPU
+  → schedule 将 root 放进 _processTiles
+  → processTiles 分帧创建 buffer/shader/command
+  → root 尚未 READY 时仍不会深入其 PageLOD
+
+再下一帧或更晚：root READY
+  → schedule 才把 root 压入 stack
+  → PageLOD.canRefine 决定当前层或 child
+  → updateTiles 将选中实体提交到 commandList
+```
+
+热运行时通常是另一条更短的路径：
+
+```text
+已有 READY Tile
+  → updateVisibility / touch
+  → PageLOD.update
+  → canRefine=false：直接选择当前 PageLOD
+  → canRefine=true 且 child READY：继续下钻
+  → 无新请求、无新 GPU job 时，主要工作是更新 render queue 和 commandList
+```
+
+实际移动相机时往往是混合状态：画面中心附近的 Tile 处于热运行，刚进入视野的 child 处于冷启动。截图时应避免只截“全冷”或“全热”的理想状态；一张有价值的热运行图应同时显示已 READY 的父/兄弟 Tile，以及新进入 `_requestTiles` 或 `_processTiles` 的 child。
+
+冷启动与热运行的截图判据：
+
+| 截图类型 | 建议字段 | 配套文字应说明 |
+| --- | --- | --- |
+| 冷启动 `schedule` | `frameNumber`、root URL、`contentState`、`visible`、`_requestTiles.length`、`_processTiles.length`、`_renderQueue.length` | “调度已开始，但 root 还未解析/就绪；空白是数据链路尚未走完，不是 LOD 没有命中。” |
+| 热运行 `schedule` | READY Tile URL、PageLOD `canRefine`、child 状态、三个队列长度、selected PageLOD 数 | “内容已复用；本帧主要做可见性和 LOD 选择，只有新 child 才进入请求/处理链。” |
+| 冷热混合帧 | 父 Tile 的 READY 状态、新 child 的 `UNLOADED/LOADING`、父层是否入 render queue | “同一帧可以同时存在复用内容和新内容，父层承担 child 未 ready 期间的视觉连续性。” |
+
+**本节小结：** 冷启动关注“第一份数据如何进入系统”，热运行关注“已有数据如何被重新选择”。不要用首帧空队列判断调度器失效，也不要用热运行的短路径推断首次加载没有解析和 GPU 创建阶段。
+
+<!-- 截图占位符：冷启动与热运行并排对照。建议文件名：schedule-cold-vs-hot.png；左图 root UNLOADED→_requestTiles，右图 READY→PageLOD.canRefine→_renderQueue。配套文字：schedule 算法未改变，改变的是 Tile 的持久状态与缓存命中情况。 -->
+
+> 截图占位符：冷启动和热运行的 `schedule` 并排对照（队列、Tile 状态、PageLOD 决策）。
 
 ## 6. Scheduler：LOD 调度的完整算法
 
 源码：[S3MLayerScheduler.js:62](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MLayerScheduler.js#L62)
 
-这是 S3M 调度的核心。完整算法分两个阶段：
+这是 S3M 调度的核心。完整算法可以分为“根节点入口、READY Tile 的 PageLOD 深度优先遍历、选中内容汇总、请求优先级计算”四个连续阶段；其中前两个阶段决定树怎么走，后两个阶段把决策交给 Layer 的后续步骤。
+
+### 6.0 调度器的两个内部容器与四个去重辅助函数
+
+`S3MLayerScheduler` 自身只长期持有两个可复用数组：`_stack` 和 `_selectPageLods`。每次 `schedule` 开头都会清空它们，避免为每帧反复分配临时数组：
+
+```text
+_stack           ：等待遍历 PageLOD 的 READY S3MTile，后进先出，所以是深度优先 DFS
+_selectPageLods  ：本帧最终选中的 PageLOD；末尾会展开为 layer._renderQueue
+```
+
+另外四个小函数并非“代码噪声”，而是用帧号保证同一 Tile 在同一帧最多进入一次对应流程：
+
+| 函数 | 写入的 Tile 字段 | 防止什么重复工作 | 为什么必要 |
+| --- | --- | --- | --- |
+| `updateTile` | `updatedVisibilityFrame` | 同一 Tile 被多个路径访问时重复计算视锥、距离和 foveated factor | 可见性计算涉及包围体与相机，树越深越不应重复 |
+| `loadTile` | `requestedFrame` | 同帧重复加入 `_requestTiles` | 同一 child 可能因多个调度分支被再次检查；网络请求必须去重 |
+| `processTile` | `processFrame` | 同帧重复推进 GPU 创建 | Shader/buffer job 不能被同帧多次投递 |
+| `touchTile` | `touchedFrame` | 同帧多次调整 LRU 链表 | 可见 Tile 会在 root、stack、child 多处被接触，cache 只需一次最近使用标记 |
+
+这些字段不是 Tile 的永久内容状态；它们仅回答“这一帧是否已经做过某类工作”。`contentState` 才回答“这个 S3MB 的内容现在处于加载、已解析或 ready 的哪一阶段”。
 
 ### 6.1 阶段一：处理根节点
 
@@ -164,7 +355,7 @@ if (frameState.newFrame) {
  ├── updateVisibility：计算可见性和距离
  ├── visible === false → 跳过（整棵子树不参与本帧）
  ├── contentState === UNLOADED → 放入 _requestTiles（需要下载）
- ├── contentState === LOADED → 放入 _processTiles（需要创建 GPU 资源）
+ ├── 已解析、待 GPU → 放入 _processTiles（源码以未定义的 `ContentState.LOADED` 比较）
  └── contentState === READY → 压入 DFS stack（进入 PageLOD 遍历）
 ```
 
@@ -193,6 +384,10 @@ for (let i = 0, j = layer._rootTiles.length; i < j; i++) {
 }
 ```
 
+当前源码有一个需要如实记录的状态机细节：`ContentState.js` 定义了 `UNLOADED`、`LOADING`、`PARSING`、`READY`、`FAILED`，但这里和 `contentReadyFunction` 使用 `ContentState.LOADED`。该成员没有在枚举中定义，JavaScript 读到的是 `undefined`；两处比较/赋值因此可能“碰巧匹配”。本文中“已解析、待 GPU”描述的是这个实际中间阶段，不能把 `LOADED` 当作可靠的公开状态契约。
+
+对 root 来说，可见性失败是最强的剪枝：Scheduler 不会把不可见 root 请求、处理或压入 stack，因此它下面尚未建立的子树也不会产生网络与 GPU 成本。这是空间索引真正节省资源的第一层，而不仅是“画之前不显示”。
+
 ### 6.2 阶段二：深度优先遍历 PageLOD
 
 当一个 Tile 进入 READY 状态后，Scheduler 遍历它的所有 PageLOD，对每个分支做独立决策：
@@ -204,9 +399,9 @@ while (stack 非空) {
      ├── 叶子节点 → 选中当前 PageLOD
      ├── canRefine === false → 选中当前 PageLOD（精度够了）
      ├── canRefine === true，child 未创建 → 创建 child，选中当前 PageLOD
-     ├── child 不可见 → 跳过
+     ├── child 不可见 → 跳过该 child 分支（当前代码也不选父 PageLOD）
      ├── child UNLOADED → 请求 child，选中当前 PageLOD
-     ├── child LOADED → 处理 child，选中当前 PageLOD
+     ├── child 已解析、待 GPU → 处理 child，选中当前 PageLOD
      └── child READY → 压入 stack（递归进入 child 的 PageLOD）
 }
 ```
@@ -255,7 +450,9 @@ while (stack.length) {
 }
 ```
 
-**关键洞察：** 父 PageLOD 会一直被选中并绘制，直到 child 完全 READY。这保证了细化过程中画面不会出现空洞——这是 S3M 调度最重要的用户体验保证。
+**关键洞察：** 对 child “未创建、UNLOADED、LOADING、已解析待 GPU”这几种正常准备状态，代码都会选中父 PageLOD，使细化不会因为网络或 GPU 延迟而立刻丢失父层。child READY 后，调度器转入 child 的 PageLOD。
+
+但应区分“设计意图”和“当前代码边界”：若 `updateTile` 后发现 `childTile.visible === false`，代码直接 `continue`，没有将当前父 PageLOD 放进 `selectPageLods`。因此不能笼统宣称任何情况下父层都会兜底；遇到分支消失时，应截图比对父/子包围体、child 的 `visible` 与 `visibilityPlaneMask`。
 
 ### 6.3 最终输出：selectPageLods → _renderQueue
 
@@ -268,6 +465,71 @@ for (let i = 0, j = selectPagelods.length; i < j; i++) {
 ```
 
 所有被选中的 PageLOD 的 `renderEntities` 汇聚为本帧的绘制队列。
+
+这里采用 `layer._renderQueue = layer._renderQueue.concat(pageLod.renderEntities)`，即把 PageLOD 的实体扁平化为 Layer 级数组。原因是下一阶段只需要线性遍历实体并调用 `entity.update(frameState, layer)`，不再需要知道实体最初属于哪个 PageLOD；LOD 的选择已经在此之前完成。
+
+### 6.4 为什么选择 PageLOD，而不是直接选择 Tile
+
+S3M 的 `S3MTile` 对应一个 S3MB 文件，而一个文件可以包含多个 PageLOD 和多个 geode/RenderEntity。若 Scheduler 只按 Tile 粒度做“画或不画”，就无法表达同一文件中不同空间分支的细化状态。
+
+```text
+一个 READY Tile
+  ├─ PageLOD A：近处，canRefine = true  → 创建/请求 A 的 child
+  ├─ PageLOD B：远处，canRefine = false → 继续画 B 当前层
+  └─ PageLOD C：叶子                  → 直接画 C 当前层
+```
+
+因此 `selectPageLods` 是关键中间产物：它允许一个 Tile 同时保留某些父层实体、细化另一些分支。这样既减少不必要的 child 请求，也避免因为一个局部区域靠近相机而强迫整个 S3MB 文件的所有内容一起切换。
+
+### 6.5 一次 `schedule` 的精确时序与跨帧边界
+
+| 时点 | Scheduler/Layer 中发生的事 | 这一时点不会发生的事 |
+| --- | --- | --- |
+| 帧开始 | `prePassesUpdate` 清空 Layer 三个工作清单 | 不销毁已解析 Tile，也不清掉其 PageLOD/GPU 资源 |
+| `schedule` | 基于这一帧的相机、视锥和已有状态填充请求/处理/绘制清单 | 不发请求、不解压、不创建 GPU buffer |
+| `requestTiles` | 排序并尝试发起 HTTP 请求 | 网络回调通常不会在同一同步步骤完成内容装配 |
+| `processTiles` | 推进本帧开始前已经处于“已解析待 GPU”的 Tile | 不会让刚从网络回调解析出来的 Tile 立即被本次 scheduler 深入遍历 |
+| `updateTiles` | 为 schedule 已选中的父/子实体提交 command | 不重新运行 LOD 判断 |
+| 下一帧 | 再次 schedule，才会看到上帧下载/处理之后的新状态 | 不应假设状态改变自动回填上一帧的 render queue |
+
+这个边界解释了两类看似“多等一帧”的现象：首次 `createChildTile` 后，child 通常下一帧才被放入 `_requestTiles`；实体在本帧 `transformResource` 末尾变 ready 后，通常下一帧才会被 Scheduler 作为 READY Tile 深入遍历。它们是通过帧级工作清单换来的确定性，而不是简单的漏调度。
+
+### 6.6 请求优先级：收集范围、数值构成与当前实现观察
+
+`updatePriority(layer, frameState)` 只遍历本帧 `_requestTiles`，并在所有 PageLOD 选择完成后执行。其目的不是影响“要不要细化”，而是在多个都需要加载的 Tile 之间决定谁先尝试占用网络槽位。`requestTiles` 使用 `a.priority - b.priority` 升序排序，因此数值更小的候选排在前面。
+
+优先级由 `S3MTile.updatePriority` 把 foveated factor、pixel 和 distance 三个归一化分量压进不同十进制位；这是一种轻量的字典式排序近似：先偏向视线附近和屏幕上更重要的内容，再考虑距离。可见性与 PageLOD `canRefine` 决定候选集合，priority 只决定候选集合内的顺序。
+
+当前实现有两项必须与算法解释分开看的事实：
+
+1. `updateMinimumMaximumPriority` 会读取 `tile.pixel`，但当前 S3MTiles 模块没有为 `tile.pixel` 赋值；`S3MPageLod.update` 中的 pixel 是局部变量。该分量和相应 min/max 可能成为 `NaN`，从而使请求排序不可靠，但不会改变 Pixel LOD 的 `canRefine` 公式本身。
+2. `_minimumPriority` / `_maximumPriority` 在 Layer 构造时初始化；当前调度模块中未见每帧重置。即使 pixel 问题修复，归一化范围也是跨已访问 Tile 累积，而不是严格的“本帧候选集合范围”。性能调优时应把它视为当前源码行为，而不是通用 S3M 规则。
+
+### 6.7 Scheduler 的关键断点与一张有效的状态截图
+
+| 位置 | 最少要截取的字段 | 这个断点最适合回答什么 |
+| --- | --- | --- |
+| `schedule` 开头 | `frameState.frameNumber`、root 数、三个 Layer 队列长度、`_stack.length`、`_selectPageLods.length` | 是否从一个干净的帧级选择过程开始 |
+| `updateTile` 后 | `tile.visible`、`distanceToCamera`、`centerZDepth`、`visibilityPlaneMask`、`foveatedFactor` | 为什么该 Tile 被剪枝或保留 |
+| `pageLod.update` 后 | `rangeMode`、`rangeData`、`canRefine`、包围体半径、child 是否已创建 | 为什么父层继续画或为什么需要 child |
+| child 状态分流前 | `child.contentState`、`child.visible`、`requestedFrame`、`processFrame`、`touchedFrame` | child 当前是创建、下载、GPU 准备还是已接管；是否同帧被重复处理 |
+| `_renderQueue` 汇总后 | selected PageLOD 数、每个 `renderEntities.length`、最终 render queue 长度、request tile priority | 本帧到底会画什么、会请求什么；不要只看页面画面 |
+
+### 调度阶段现有截图
+
+![冷启动：root Tile 首次进入请求分支](../debug-images/schedule_1.png)
+
+图中断点位于 root Tile 的 `ContentState.UNLOADED` 分支。配套文字应说明：此时 `schedule` 已完成可见性判断，root 会进入 `_requestTiles`，但还没有进入解析和 GPU 创建；截图中的 root 状态、当前帧号和 root URL 是判断“是否发起首个请求”的核心证据。
+
+![热运行或细化：PageLOD 计算 canRefine](../debug-images/schedule_2.png)
+
+图中断点位于 PageLOD 遍历和 `canRefine` 分支。配套文字应说明：Tile 已经拥有 PageLOD 和 RenderEntity，当前 `rangeData`、`rangeMode`、`canRefine`、child 状态决定是继续选父层还是向更细层下钻。若截图中 `priority: NaN`，应按文档第 6.6 节记录为当前源码的优先级实现观察，不要把它误判为 PageLOD 的 `canRefine` 错误。
+
+<!-- 截图占位符：Scheduler PageLOD 深度优先遍历结束。建议文件名：schedule-render-queue.png；断点：`selectPagelods` 汇总循环之后；应显示 stack.length、selected PageLOD 数、每个 renderEntities.length、layer._renderQueue.length。配套文字：本帧最终选择了哪些实体进入 updateTiles。 -->
+
+> 截图占位符：`selectPageLods → _renderQueue` 的最终汇总结果。
+
+**本节小结：** Scheduler 的本质不是递归地“把所有子 Tile 加载出来”，而是每帧做一份最小工作计划：不可见就剪枝；当前层够用就画当前层；需要细化但 child 未 ready 就保留父层并推进 child；child ready 才继续下钻。PageLOD 粒度、帧号去重、LRU touch 和后置优先级共同让这份计划既稳定又可扩展。
 
 ## 7. PageLOD 的 canRefine 判定：三种 LOD 公式
 
@@ -367,6 +629,10 @@ function isLayerVisible(layer, frameState) {
 
 **排查链：** 模型不显示时，第一步检查可见性，而非 LOD 或解析。
 
+<!-- 截图占位符：Tile 可见性判定。建议文件名：tile-visibility.png；断点：S3MTile.updateVisibility 返回后；应显示 camera.positionWC、distanceToCamera、centerZDepth、visibilityPlaneMask、visible、visibleDistanceMin/Max。配套文字：只有视锥、距离范围和 Layer 可见性都通过，Tile 才能进入后续调度。 -->
+
+> 截图占位符：`updateVisibility` 的相机、包围体和 `visible` 判定结果。
+
 ## 9. 父子 Tile 的切换时序
 
 理解调度的关键在于理解"父层在什么时候让位给子层"。完整时序如下：
@@ -387,7 +653,7 @@ function isLayerVisible(layer, frameState) {
       └── 不重复请求
       └── 父 PageLOD 继续绘制
 
-帧 M+1：child 已解析 (LOADED)
+帧 M+1：child 已解析、待 GPU（当前代码写入 `ContentState.LOADED`）
       └── 行为：processTile(child) → 创建 GPU 资源
       └── 父 PageLOD 继续绘制
 
@@ -399,7 +665,11 @@ function isLayerVisible(layer, frameState) {
 
 **两个关键点：**
 1. 首次 `createChildTile()` 时不发网络请求——通常下一帧才加入 `_requestTiles`。
-2. 在 child READY 之前，父层**始终被选中并绘制**——这保证了连续的视觉体验。
+2. 在 child 未创建、UNLOADED、LOADING 或已解析待 GPU 时，父层会被选中并绘制；但 child 已创建后若被判为不可见，当前分支不会再显式选中父层，需结合包围体与 `visible` 排查。
+
+<!-- 截图占位符：父子 Tile 接管过程。建议文件名：tile-parent-child-handoff.png；建议连续三张：父层继续绘制、child LOADING/处理、child READY 后进入 stack；应显示父/子 URL、contentState、canRefine、selected PageLOD 和 renderQueue。配套文字：父层持续显示的前提是 child 处于正常准备状态且可见；READY 后才下钻。 -->
+
+> 截图占位符：父 PageLOD → child Tile 的三阶段接管过程。
 
 ## 10. 请求调度与优先级
 
@@ -467,6 +737,14 @@ async function contentReadyFunction(layer, tile, arrayBuffer) {
 **两步串联：**
 1. `S3ModelParser.parseBuffer`：纯二进制解析，把 ArrayBuffer 拆成中间对象
 2. `S3MContentParser.parse`：把中间对象装配为运行时的 PageLOD 和 RenderEntity
+
+<!-- 截图占位符：requestContent 网络请求。建议文件名：request-content-network.png；断点：S3MTile.requestContent 中 fetchArrayBuffer 返回后；应同时显示 tile.contentResource.url、Request 状态、contentState=LOADING、Network 的 .s3mb 响应。配套文字：_requestTiles 只是候选清单，真正的请求在这里才尝试发出。 -->
+
+> 截图占位符：`requestContent` 与 Network `.s3mb` 请求对应关系（URL、Request 状态、Tile 状态）。
+
+<!-- 截图占位符：请求被 Cesium RequestScheduler 暂缓。建议文件名：request-throttled.png；断点：fetchArrayBuffer 返回 undefined 的分支；应显示 RequestScheduler 未接受请求、tile.requestedFrame、priority 和下一帧重试。配套文字：没有 Network 请求不一定是 URL 错误，也可能是请求节流。 -->
+
+> 截图占位符：请求被节流时的 `undefined` Promise 与下一帧重试。
 
 ## 12. S3ModelParser.parseBuffer：S3MB 二进制格式剖析
 
@@ -718,6 +996,10 @@ result = {
 
 **它不含任何 GPU 资源**——没有 Buffer、没有 Texture 对象、没有 Shader。它只是把二进制字节翻译成了 JavaScript 可操作的结构化数据。
 
+<!-- 截图占位符：parseBuffer 输出总览。建议文件名：parse-buffer-output.png；断点：parseBuffer 返回前；应显示 version、compressedType、bytesOffset、groupNode.pageLods.length、geoPackage 数量、texturePackage 数量和 materials。配套文字：二进制解析成功只代表结构化中间对象完整，尚未形成 GPU 资源。 -->
+
+> 截图占位符：`S3ModelParser.parseBuffer` 返回前的中间对象统计与最后一个 `bytesOffset`。
+
 ## 13. S3MContentParser.parse：从中间对象到运行时描述
 
 源码：[S3MContentParser.js:266](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MContentParser.js#L266)
@@ -841,8 +1123,12 @@ ArrayBuffer
   → S3ModelParser.parseBuffer → 中间对象 (groupNode/geoPackage/texturePackage/materials)
   → S3MContentParser.parse   → PageLOD 描述 + RenderEntity
   → createChildren           → tile.pageLods[] 建立完成
-  → tile.contentState = LOADED
+  → tile 进入“已解析、待 GPU”中间阶段（当前代码写入未定义的 `ContentState.LOADED`）
 ```
+
+<!-- 截图占位符：S3MContentParser.parse 装配结果。建议文件名：content-parser-assembly.png；断点：`await S3MContentParser.parse(...)` 返回后、`createChildren` 之前；应显示 content.version、materialTable 的材质/纹理数量、pagelods.length、每个 PageLOD 的 rangeMode/rangeList/childTile/renderEntities.length，以及 layer.fileType。配套文字：此时已完成格式对象到 RenderEntity 描述的装配，但还没有 GPU buffer、shader 或 DrawCommand。 -->
+
+> 截图占位符：`S3MContentParser.parse` 返回的 PageLOD 描述、材质表和 RenderEntity 数量。
 
 ## 14. S3MB 格式的完整数据流图
 
@@ -894,7 +1180,7 @@ ArrayBuffer
 
 源码：[S3MTile.js:325](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MTile.js#L325), [S3MCacheFileRenderEntity.js:247](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/Factory/S3MCacheFileRenderEntity.js#L247)
 
-当 Tile 处于 `LOADED` 状态，Scheduler 将其放入 `_processTiles`。`processTiles` 调用 `tile.transformResource()`，它遍历所有 RenderEntity，逐步创建 GPU 资源：
+当 Tile 处于“已解析、待 GPU”中间阶段时，Scheduler 将其放入 `_processTiles`。当前源码以未定义的 `ContentState.LOADED` 表达这一阶段，详见第 6 节的状态机说明。`processTiles` 调用 `tile.transformResource()`，它遍历所有 RenderEntity，逐步创建 GPU 资源：
 
 ```text
 transformResource 执行顺序：
@@ -906,6 +1192,10 @@ transformResource 执行顺序：
 ```
 
 GPU 资源创建通过 `frameState.jobScheduler` 预算分帧执行。所有 entity 都 ready 后，`tile.contentState` 才进入 `READY`。
+
+<!-- 截图占位符：GPU 资源分帧创建。建议文件名：transform-resource-jobs.png；断点：S3MTile.transformResource 或 RenderEntity.transformResource；应显示 vertexBufferToCreate、indexBufferToCreate、shaderProgramToCreate 三个队列跨帧减少，VertexArray/ShaderProgram/colorCommand 和 entity.ready。配套文字：解析完成不等于 GPU ready，jobScheduler 可能让这一步持续多个 frame。 -->
+
+> 截图占位符：`transformResource` 的三类 GPU 创建队列与 `entity.ready` 状态。
 
 ## 16. DrawCommand 提交（概要）
 
@@ -922,6 +1212,10 @@ entity.update(frameState)
 
 `DrawCommand` 携带了 `VertexArray`、`ShaderProgram`、`UniformMap`、`RenderState` 和 `Pass` 等完整信息。它不是已经画好的像素，而是一张"请在本帧按这些资源绘制"的任务单。
 
+<!-- 截图占位符：DrawCommand 提交前后。建议文件名：update-command-list.png；断点：S3MCacheFileRenderEntity.update 中 push 前后；应显示 entity.ready、colorCommand、style3D.fillStyle、command.pass、frameState.commandList.length 前后值。配套文字：RenderEntity 已 ready 仍要被 Scheduler 选中并 push command，才有机会进入 Cesium 后续渲染 pass。 -->
+
+> 截图占位符：`RenderEntity.update` 将 `colorCommand` push 到 `frameState.commandList` 的前后对照。
+
 ## 17. 缓存与回收（概要）
 
 源码：[S3MLayerCache.js](../S3M_SDK/S3M_JS/S3M_module/S3MTiles/S3MLayerCache.js)
@@ -930,6 +1224,10 @@ entity.update(frameState)
 - `postPassesUpdate` 阶段调用 `unloadTiles`，按 LRU 策略回收不活跃的 Tile。
 - `tile.free()` 销毁 PageLOD 和 RenderEntity 的 GPU 资源。
 - 再次可见时重新走请求→解析→资源创建链路。
+
+<!-- 截图占位符：Cache 回收。建议文件名：cache-unload-and-reload.png；断点：postPassesUpdate/freeResource/unloadTile；应显示 tile.cacheNode、touchedFrame、contentState、pageLods.length，以及重新进入视野后的 URL 和请求状态。配套文字：touch 保护当前访问内容，free 后 Tile 才能重新走冷启动链路。 -->
+
+> 截图占位符：LRU touch、回收和重新请求的前后状态。
 
 ---
 
@@ -992,6 +1290,24 @@ S3M 的核心设计智慧在于 **调度策略和数据格式的耦合**：
   → 检查 colorCommand（DrawCommand 是否存在）
   → 检查 frameState.commandList 长度变化
 ```
+
+### 20.1 截图补充总表
+
+文档中的截图应服务于“状态转移”说明，而不是单纯展示 DevTools 界面。建议按下面的优先级逐步补齐：
+
+| 优先级 | 建议截图 | 当前状态 | 图片旁必须回答的问题 |
+| --- | --- | --- | --- |
+| P0 | `load-config_1.png`、`load-config_2.png` | 已有 | 配置读到了什么、root Tile 如何建立、首个 URL 和包围体是什么？ |
+| P0 | `schedule_1.png`、`schedule_2.png` | 已有 | 冷启动 root 为什么进入请求、热运行 PageLOD 为什么触发 `canRefine`？ |
+| P0 | `update.png` | 已有 | `S3MTilesLayer.update` 四个阶段从哪里开始、各阶段输出给谁？ |
+| P0 | `request-content-network.png` | 占位 | `_requestTiles` 中的候选如何变成真实 `.s3mb` 网络请求？请求被节流时是什么状态？ |
+| P0 | `parse-buffer-output.png`、`content-parser-assembly.png` | 占位 | 二进制中间对象何时完整、何时已经装配成 PageLOD/RenderEntity？ |
+| P1 | `tile-visibility.png`、`schedule-render-queue.png` | 占位 | 可见性剪枝后本帧到底选择了哪些 PageLOD 和实体？ |
+| P1 | `tile-parent-child-handoff.png`、`schedule-cold-vs-hot.png` | 占位 | 冷启动、热运行和父子 Tile 接管的差别是什么？ |
+| P1 | `transform-resource-jobs.png`、`update-command-list.png` | 占位 | 解析完成后为什么还要等待 GPU job，以及 ready 实体如何进入 commandList？ |
+| P2 | `cache-unload-and-reload.png` | 占位 | touch、LRU 回收和重新进入视野后的冷启动如何衔接？ |
+
+每张图片建议配三句短文：第一句说明“断点在哪个方法”；第二句列出“此刻最重要的 3～6 个字段”；第三句明确“从这些字段能得出什么结论，下一步应追哪个方法”。避免只写“这里可以看到 Tile 已加载”，因为“已下载、已解析、GPU ready、已提交命令”是四个不同结论。
 
 ## 21. 源码阅读路线
 

@@ -1,7 +1,7 @@
 # Runtime 调试过程中的变量
 
 
-## `S3MTilesLayer.prototype.loadConfig`
+## S3MTilesLayer.prototype.loadConfig
 fetchJson返回的S3MB config:
 ```
 {
@@ -73,4 +73,54 @@ fetchJson返回的S3MB config:
         }
     }
 }
+```
+
+## S3MTilesLayer.prototype.update
+S3MTilesLayer执行更新时这一帧的全局状态的属性名称:
+```
+[
+    "context",
+    "commandList",
+    "shadowMaps",
+    "brdfLutGenerator",
+    "environmentMap",
+    "sphericalHarmonicCoefficients",
+    "specularEnvironmentMaps",
+    "specularEnvironmentMapsMaximumLOD",
+    "mode",
+    "morphTime",
+    "frameNumber",
+    "newFrame",
+    "time",
+    "jobScheduler",
+    "mapProjection",
+    "camera",
+    "cameraUnderground",
+    "globeTranslucencyState",
+    "cullingVolume",
+    "occluder",
+    "maximumScreenSpaceError",
+    "pixelRatio",
+    "passes",
+    "creditDisplay",
+    "afterRender",
+    "scene3DOnly",
+    "fog",
+    "atmosphere",
+    "verticalExaggeration",
+    "verticalExaggerationRelativeHeight",
+    "shadowState",
+    "splitPosition",
+    "frustumSplits",
+    "backgroundColor",
+    "light",
+    "minimumDisableDepthTestDistance",
+    "invertClassification",
+    "invertClassificationColor",
+    "useLogDepth",
+    "tilesetPassState",
+    "minimumTerrainHeight",
+    "pickingMetadata",
+    "pickedMetadataInfo"
+]
 ```
